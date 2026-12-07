@@ -9,11 +9,11 @@ import { getAIReply, getAdvisorInfo, createGroqChat } from './ai.js'
 import { sendAdminAlert, setAdminSocket } from './alerts.js'
 import { usePostgresAuthState } from './waAuth.js'
 import { createInboundHandler } from './inbound.js'
-import { conversationJid } from './waMessage.js'
+import { conversationJid, lidPhonePair } from './waMessage.js'
 
 dotenv.config()
 
-const { DisconnectReason, fetchLatestBaileysVersion, makeCacheableSignalKeyStore } = B
+const { DisconnectReason, fetchLatestBaileysVersion, makeCacheableSignalKeyStore, downloadHistory } = B
 
 // Permite separar sesiones (p. ej. local vs. producción) usando la misma base de datos
 const WA_SESSION_ID = process.env.WA_SESSION_ID || 'default'
@@ -103,6 +103,41 @@ function setWaStatus(status) {
   pushEvent('wa', { status })
 }
 
+// ── Números reales detrás de los IDs internos (@lid) ──────────────────
+// WhatsApp manda el número real en el historial de chats (al vincular) y en la agenda del
+// celular. Se acumulan y se guardan por tandas; los contactos que estaban con el ID pasan a su número.
+const pendingLids = new Map()
+let lidFlushTimer = null
+function learnLids(pairs) {
+  for (const p of pairs || []) if (p) pendingLids.set(p.lid, p.phone)
+  if (!pendingLids.size || lidFlushTimer) return
+  lidFlushTimer = setTimeout(async () => {
+    lidFlushTimer = null
+    const batch = [...pendingLids].map(([lid, phone]) => ({ lid, phone }))
+    pendingLids.clear()
+    try {
+      const r = await db.saveLidMappings(batch)
+      console.log(`[LID] ${r.saved} números reales recibidos de WhatsApp; ${r.updated} contactos del dashboard actualizados`)
+      if (r.updated) pushEvent('chat', { convId: null })  // refrescar la lista del dashboard
+    } catch (err) {
+      console.error('[LID] Error guardando números:', err.message)
+    }
+  }, 2000)
+}
+
+// Lee la lista oficial de equivalencias que trae cada bloque de historial (uno por vez)
+let historyScan = Promise.resolve()
+function scanHistoryForLids(notification) {
+  if (!notification?.directPath) return
+  historyScan = historyScan.then(async () => {
+    const data = await downloadHistory(notification, {})
+    learnLids([
+      ...(data.phoneNumberToLidMappings || []).map(m => lidPhonePair(m.pnJid, m.lidJid)),
+      ...(data.conversations || []).map(c => lidPhonePair(c.id, c.pnJid, c.lidJid)),
+    ])
+  }).catch(err => console.error('[LID] No se pudo leer el historial:', err.message))
+}
+
 // ── Procesamiento de mensajes entrantes ───────────────────────────────
 const inbound = createInboundHandler({
   notify: (...args) => createAndPushNotif(...args),
@@ -169,6 +204,11 @@ async function connectToWhatsApp() {
       markOnlineOnConnect: false,
       syncFullHistory: false,
       getMessage: async (key) => sentMessages.get(key.id),
+      // Se procesa el historial normal y además se leen las equivalencias ID -> número
+      shouldSyncHistoryMessage: (notification) => {
+        scanHistoryForLids(notification)
+        return true
+      },
     })
     activeSock = sock
 
@@ -189,6 +229,15 @@ async function connectToWhatsApp() {
       if (sock !== activeSock) return
       inbound.handleUpsert(sock, event)
     })
+    // Números reales: historial de chats y agenda de contactos del celular
+    sock.ev.on('messaging-history.set', ({ chats = [], contacts = [] }) => {
+      learnLids([
+        ...chats.map(c => lidPhonePair(c.id, c.pnJid, c.lidJid)),
+        ...contacts.map(c => lidPhonePair(c.id, c.jid, c.lid)),
+      ])
+    })
+    sock.ev.on('contacts.upsert', (list) => learnLids((list || []).map(c => lidPhonePair(c.id, c.jid, c.lid))))
+    sock.ev.on('contacts.update', (list) => learnLids((list || []).map(c => lidPhonePair(c.id, c.jid, c.lid))))
   } finally {
     connecting = false
   }

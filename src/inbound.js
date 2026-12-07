@@ -30,6 +30,7 @@ export function createInboundHandler({
 } = {}) {
   const seen = new Map()     // mensajes ya procesados (WhatsApp a veces entrega dos veces)
   const queues = new Map()   // una cola por chat: los mensajes de un cliente se procesan en orden
+  const knownLids = new Set() // IDs internos cuya equivalencia con el número ya se guardó
 
   function markSeen(key) {
     if (seen.has(key)) return false
@@ -138,6 +139,18 @@ export function createInboundHandler({
     if (content.kind === 'ignore') return   // reacciones, borrados, ediciones, etc.
 
     const who = resolveSender(msg.key)
+    if (!who.phone && who.lid) {
+      // WhatsApp mandó solo el ID interno: buscar el número real aprendido del historial/agenda
+      const pn = await db.getPhoneForLid(who.lid).catch(() => null)
+      if (pn) {
+        who.phone = pn
+        who.phoneJid = `${pn}@s.whatsapp.net`
+        who.identifier = pn
+      }
+    } else if (who.phone && who.lid && !knownLids.has(who.lid)) {
+      knownLids.add(who.lid)
+      db.saveLidMappings([{ lid: who.lid, phone: who.phone }]).catch(e => console.error('[LID]', e.message))
+    }
     if (!who.identifier) {
       console.log(`[SKIP] No se pudo identificar el remitente de ${who.jid}`)
       return

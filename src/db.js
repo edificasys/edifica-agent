@@ -100,6 +100,14 @@ async function runMigrations() {
     await pool.query(`
       ALTER TABLE planillas_medidas ADD COLUMN IF NOT EXISTS pdf_base64 TEXT
     `)
+    // Equivalencias ID interno de WhatsApp (@lid) -> número real
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS wa_lid_map (
+        lid        TEXT PRIMARY KEY,
+        phone      TEXT NOT NULL,
+        updated_at TIMESTAMPTZ DEFAULT NOW()
+      )
+    `)
     // Marcar conversaciones antiguas como recontactadas para que el bot nunca envíe mensajes no solicitados a contactos viejos
     await pool.query(`
       UPDATE conversations SET recontact_sent = true WHERE recontact_sent IS NULL OR recontact_sent = false
@@ -223,6 +231,65 @@ export const db = {
       LIMIT 1
     `, [jid, user || ''])
     return rows[0] || null
+  },
+
+  // ── IDs internos de WhatsApp (@lid) -> número real ───────────────
+  async getPhoneForLid(lid) {
+    if (!lid) return null
+    const { rows } = await pool.query('SELECT phone FROM wa_lid_map WHERE lid = $1', [lid])
+    return rows[0]?.phone || null
+  },
+
+  // Guarda equivalencias y pasa los contactos guardados con su ID interno a su número real.
+  async saveLidMappings(pairs) {
+    const map = new Map()
+    for (const p of pairs || []) if (p?.lid && p?.phone && p.lid !== p.phone) map.set(String(p.lid), String(p.phone))
+    if (!map.size) return { saved: 0, updated: 0 }
+    const lids = [...map.keys()]
+    const phones = lids.map(l => map.get(l))
+    const client = await pool.connect()
+    try {
+      await client.query('BEGIN')
+      await client.query(`
+        INSERT INTO wa_lid_map (lid, phone, updated_at)
+        SELECT l, p, NOW() FROM UNNEST($1::text[], $2::text[]) AS t(l, p)
+        ON CONFLICT (lid) DO UPDATE SET phone = EXCLUDED.phone, updated_at = NOW()
+      `, [lids, phones])
+
+      // Misma persona guardada dos veces (con ID y con número): se unifica en el del número
+      const { rows: merges } = await client.query(`
+        SELECT l.id AS lid_id, p.id AS phone_id
+        FROM contacts l
+        JOIN wa_lid_map m ON l.phone = m.lid
+        JOIN contacts p ON p.phone = m.phone
+        WHERE m.lid = ANY($1)
+      `, [lids])
+      for (const { lid_id, phone_id } of merges) {
+        await client.query('UPDATE conversations SET contact_id = $2 WHERE contact_id = $1', [lid_id, phone_id])
+        await client.query('UPDATE planillas_medidas SET contact_id = $2 WHERE contact_id = $1', [lid_id, phone_id])
+        await client.query('UPDATE appointments SET contact_id = $2 WHERE contact_id = $1', [lid_id, phone_id])
+        await client.query(`
+          UPDATE contacts p SET jid = COALESCE(p.jid, l.jid), name = COALESCE(p.name, l.name)
+          FROM contacts l WHERE p.id = $2 AND l.id = $1
+        `, [lid_id, phone_id])
+        await client.query('DELETE FROM contacts WHERE id = $1', [lid_id])
+      }
+
+      // Contactos guardados con el ID: pasan a su número (conservan conversación e historial)
+      const renamed = await client.query(`
+        UPDATE contacts c SET phone = m.phone
+        FROM wa_lid_map m
+        WHERE c.phone = m.lid AND m.lid = ANY($1)
+          AND NOT EXISTS (SELECT 1 FROM contacts p WHERE p.phone = m.phone)
+      `, [lids])
+      await client.query('COMMIT')
+      return { saved: map.size, updated: renamed.rowCount + merges.length }
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {})
+      throw err
+    } finally {
+      client.release()
+    }
   },
 
   async getRecentMessages(conversationId, limit = 10) {
@@ -375,6 +442,8 @@ export const db = {
         c.phone,
         c.name,
         c.first_contact_at,
+        -- true si "phone" es en realidad el ID interno de WhatsApp (no se conoce el número)
+        (c.jid LIKE '%@lid' AND split_part(split_part(c.jid, '@', 1), ':', 1) = c.phone) AS phone_is_lid,
         (SELECT content FROM messages WHERE conversation_id = conv.id ORDER BY created_at DESC LIMIT 1) AS last_message,
         (SELECT sender  FROM messages WHERE conversation_id = conv.id ORDER BY created_at DESC LIMIT 1) AS last_sender,
         (SELECT COUNT(*) FROM messages WHERE conversation_id = conv.id)::int AS message_count

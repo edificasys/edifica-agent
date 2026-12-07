@@ -152,6 +152,19 @@ export function resolveSender(key) {
   }
 }
 
+/**
+ * Par { lid, phone } a partir de varios JIDs de la misma persona (historial de chats,
+ * agenda del celular, mensajes). Devuelve null si no están los dos.
+ */
+export function lidPhonePair(...jids) {
+  const lidJid = jids.find(isLidJid)
+  const pnJid = jids.find(isPhoneJid)
+  if (!lidJid || !pnJid) return null
+  const lid = jidUser(lidJid)
+  const phone = jidUser(pnJid)
+  return lid && phone && lid !== phone ? { lid, phone } : null
+}
+
 /** JID para enviar a una conversación guardada en la BD. */
 export function conversationJid(conv) {
   const stored = [conv?.contact_jid, conv?.jid].find(isDirectChat)
