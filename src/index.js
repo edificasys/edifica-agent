@@ -43,12 +43,18 @@ function pushLog(level, ...args) {
 }
 
 const _origLog   = console.log
+const _origWarn  = console.warn
 const _origError = console.error
 console.log   = (...a) => { _origLog(...a);   pushLog('info',  ...a) }
+console.warn  = (...a) => { _origWarn(...a);  pushLog('info',  ...a) }  // antes no se veían en el dashboard
 console.error = (...a) => { _origError(...a); pushLog('error', ...a) }
 
 // Una promesa rechazada sin catch no debe tumbar el worker (y con él la conexión de WhatsApp)
-process.on('unhandledRejection', (err) => console.error('[unhandledRejection]', err?.message || err))
+process.on('unhandledRejection', (err) => {
+  const where = String(err?.stack || '').split('\n').slice(1, 4).map(s => s.trim()).join(' | ')
+  const data = err?.data ? ` data=${JSON.stringify(err.data).slice(0, 200)}` : ''
+  console.error('[unhandledRejection]', err?.message || err, where ? `@ ${where}` : '', data)
+})
 
 // ── Logger para Baileys (sin dependencia de pino) ─────────────────────
 const WA_LOG_LEVEL = process.env.WA_LOG_LEVEL || 'error'  // silent | error | warn

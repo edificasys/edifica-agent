@@ -29,9 +29,16 @@ const stripThinking = (s) => String(s || '').replace(/<think>[\s\S]*?<\/think>/g
 const GEMINI_PREFERRED = ['gemini-flash-latest', 'gemini-2.5-flash', 'gemini-flash-lite-latest', 'gemini-2.5-flash-lite', 'gemini-2.0-flash']
 let cachedGeminiModels = null
 let lastGeminiModelFetch = 0
+let geminiModelsInFlight = null
 
-async function getGeminiModels() {
-  if (cachedGeminiModels && Date.now() - lastGeminiModelFetch < 3600000) return cachedGeminiModels
+function getGeminiModels() {
+  if (cachedGeminiModels && Date.now() - lastGeminiModelFetch < 3600000) return Promise.resolve(cachedGeminiModels)
+  // Llamadas simultáneas comparten la misma consulta
+  if (!geminiModelsInFlight) geminiModelsInFlight = fetchGeminiModels().finally(() => { geminiModelsInFlight = null })
+  return geminiModelsInFlight
+}
+
+async function fetchGeminiModels() {
   try {
     const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200', {
       headers: { 'x-goog-api-key': geminiApiKey },
@@ -57,18 +64,29 @@ async function getGeminiModels() {
   return GEMINI_PREFERRED
 }
 
-// Prueba los modelos de Gemini en orden hasta que uno responda
+// Prueba los modelos de Gemini en orden hasta que uno responda.
+// Cada intento tiene timeout: sin él, un modelo lento dejaba al cliente esperando minutos.
+const GEMINI_TIMEOUT_MS = 25000
+const GEMINI_MAX_MODELS = 3
 async function geminiGenerate(parts, generationConfig = undefined) {
   if (!geminiApiKey) throw new Error('GEMINI_API_KEY no configurada')
   let lastErr = null
-  for (const m of await getGeminiModels()) {
+  for (const m of (await getGeminiModels()).slice(0, GEMINI_MAX_MODELS)) {
+    const t0 = Date.now()
     try {
-      const model = genAI.getGenerativeModel({ model: m, ...(generationConfig ? { generationConfig } : {}) })
+      const model = genAI.getGenerativeModel(
+        { model: m, ...(generationConfig ? { generationConfig } : {}) },
+        { timeout: GEMINI_TIMEOUT_MS }
+      )
       const result = await model.generateContent(parts)
-      return { text: result.response.text().trim(), model: m }
+      const text = result.response.text().trim()
+      if (!text) throw new Error('respuesta vacía')
+      const secs = (Date.now() - t0) / 1000
+      if (secs > 10) console.log(`[Gemini] ${m} respondió en ${secs.toFixed(1)}s`)
+      return { text, model: m }
     } catch (err) {
       lastErr = err
-      console.warn(`[Gemini] Modelo ${m} falló:`, err.message)
+      console.warn(`[Gemini] Modelo ${m} falló tras ${((Date.now() - t0) / 1000).toFixed(1)}s:`, err.message)
     }
   }
   throw lastErr || new Error('Todos los modelos de Gemini fallaron')
@@ -519,28 +537,27 @@ export async function getAIReply({ text, hasImage, imageBuffer, imageMime = 'ima
     try {
       const systemPrompt = await buildSystemPrompt('servicios', settings)
       const imagePart = { inlineData: { data: imageBuffer.toString('base64'), mimeType: imageMime || 'image/jpeg' } }
-      // Descripción para el asesor (separada de la respuesta al cliente)
-      try {
-        const desc = await geminiGenerate([
-          'Describí en 2-3 líneas qué se ve en esta imagen (materiales, tipo de obra, estado, colores). Sé objetivo y técnico. Solo la descripción, sin saludos.',
-          imagePart
-        ])
-        imageDescription = desc.text
-      } catch (err) {
-        console.error('[Gemini] Error describiendo imagen:', err.message)
-      }
-      // Respuesta al cliente (con el historial, para no perder el hilo)
       const historyText = history.slice(-6).map(m =>
         `${m.sender === 'client' ? 'Cliente' : 'Vos'}: ${m.content}`
       ).join('\n')
-      const chat = await geminiGenerate([
-        systemPrompt,
-        ...(historyText ? [`Conversación previa:\n${historyText}`] : []),
-        imagePart,
-        text || 'El cliente mandó esta imagen. Analizala, identificá qué se ve y respondé de forma útil para orientarlo.',
-        'Respondé en no más de 3 líneas.'
+      // Descripción para el asesor y respuesta al cliente en paralelo (antes iban en serie)
+      const [desc, chat] = await Promise.allSettled([
+        geminiGenerate([
+          'Describí en 2-3 líneas qué se ve en esta imagen (materiales, tipo de obra, estado, colores). Sé objetivo y técnico. Solo la descripción, sin saludos.',
+          imagePart
+        ]),
+        geminiGenerate([
+          systemPrompt,
+          ...(historyText ? [`Conversación previa:\n${historyText}`] : []),
+          imagePart,
+          text || 'El cliente mandó esta imagen. Analizala, identificá qué se ve y respondé de forma útil para orientarlo.',
+          'Respondé en no más de 3 líneas.'
+        ]),
       ])
-      reply = stripThinking(chat.text) || reply
+      if (desc.status === 'fulfilled') imageDescription = desc.value.text
+      else console.error('[Gemini] Error describiendo imagen:', desc.reason?.message)
+      if (chat.status === 'fulfilled') reply = stripThinking(chat.value.text) || reply
+      else throw chat.reason
     } catch (err) {
       console.error('Error Gemini:', err.message)
     }

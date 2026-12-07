@@ -416,7 +416,7 @@ export function createInboundHandler({
     }
 
     onReplied()
-    const preview = content.text || placeholder
+    const preview = transcribedText || content.text || savedClient
     console.log(`[${identifier}][${agentType}] → "${preview.substring(0, 40)}" → "${String(reply).substring(0, 40)}"`)
   }
 
