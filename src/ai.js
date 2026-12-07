@@ -13,6 +13,67 @@ const geminiApiKey = (process.env.GEMINI_API_KEY || '').trim().replace(/^["']|["
 const groq = new Groq({ apiKey: groqApiKey })
 const genAI = new GoogleGenerativeAI(geminiApiKey)
 
+// ── Historial → roles del modelo ────────────────────────────────
+// 'client' es el cliente; 'ai' (bot) y 'human' (operador desde el dashboard o el celular)
+// hablan en nombre del negocio. Antes los mensajes del operador se pasaban como si
+// fueran del cliente y el bot se confundía al retomar la conversación.
+const roleOf = (m) => (m.sender === 'client' ? 'user' : 'assistant')
+const historyToMessages = (history = []) =>
+  history.map(m => ({ role: roleOf(m), content: m.content || '' }))
+
+// Algunos modelos de razonamiento devuelven <think>…</think> antes de la respuesta
+const stripThinking = (s) => String(s || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim()
+
+// ── Modelos de Gemini disponibles ────────────────────────────────
+// Los 1.5 fueron dados de baja; se detectan los modelos "flash" activos de la cuenta.
+const GEMINI_PREFERRED = ['gemini-flash-latest', 'gemini-2.5-flash', 'gemini-flash-lite-latest', 'gemini-2.5-flash-lite', 'gemini-2.0-flash']
+let cachedGeminiModels = null
+let lastGeminiModelFetch = 0
+
+async function getGeminiModels() {
+  if (cachedGeminiModels && Date.now() - lastGeminiModelFetch < 3600000) return cachedGeminiModels
+  try {
+    const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200', {
+      headers: { 'x-goog-api-key': geminiApiKey },
+      signal: AbortSignal.timeout(10000),
+    })
+    const j = await r.json()
+    const available = (j.models || [])
+      .filter(m => (m.supportedGenerationMethods || []).includes('generateContent'))
+      .map(m => String(m.name || '').replace(/^models\//, ''))
+      .filter(n => n.includes('flash') && !/image|tts|audio|live|embedding|thinking|exp|preview/.test(n))
+    if (available.length) {
+      cachedGeminiModels = [
+        ...GEMINI_PREFERRED.filter(m => available.includes(m)),
+        ...available.filter(m => !GEMINI_PREFERRED.includes(m)),
+      ].slice(0, 5)
+      lastGeminiModelFetch = Date.now()
+      console.log('[Gemini] Modelos disponibles:', cachedGeminiModels.join(', '))
+      return cachedGeminiModels
+    }
+  } catch (err) {
+    console.warn('[Gemini] No se pudieron listar modelos:', err.message)
+  }
+  return GEMINI_PREFERRED
+}
+
+// Prueba los modelos de Gemini en orden hasta que uno responda
+async function geminiGenerate(parts, generationConfig = undefined) {
+  if (!geminiApiKey) throw new Error('GEMINI_API_KEY no configurada')
+  let lastErr = null
+  for (const m of await getGeminiModels()) {
+    try {
+      const model = genAI.getGenerativeModel({ model: m, ...(generationConfig ? { generationConfig } : {}) })
+      const result = await model.generateContent(parts)
+      return { text: result.response.text().trim(), model: m }
+    } catch (err) {
+      lastErr = err
+      console.warn(`[Gemini] Modelo ${m} falló:`, err.message)
+    }
+  }
+  throw lastErr || new Error('Todos los modelos de Gemini fallaron')
+}
+
 // ── Fallback a Google Gemini (infalible si Groq falla o no tiene modelos) ─
 async function callGeminiChat(messages, max_tokens = 300, temperature = 0.5) {
   if (!geminiApiKey) {
@@ -26,22 +87,10 @@ async function callGeminiChat(messages, max_tokens = 300, temperature = 0.5) {
 
   const prompt = `${systemMsg ? `INSTRUCCIONES DEL SISTEMA:\n${systemMsg}\n\n` : ''}HISTORIAL Y MENSAJES:\n${historyText}\n\nAsistente:`
 
-  const geminiModels = ['gemini-1.5-flash-latest', 'gemini-1.5-flash', 'gemini-2.0-flash', 'gemini-1.5-pro-latest']
-  for (const m of geminiModels) {
-    try {
-      const model = genAI.getGenerativeModel({
-        model: m,
-        generationConfig: { maxOutputTokens: max_tokens, temperature }
-      })
-      const result = await model.generateContent(prompt)
-      const text = result.response.text().trim()
-      console.log(`[Gemini Fallback Exitoso] Respondido usando ${m}`)
-      return { choices: [{ message: { content: text } }] }
-    } catch (err) {
-      console.warn(`[Gemini Fallback] Modelo ${m} falló:`, err.message)
-    }
-  }
-  throw new Error('Todos los modelos de Gemini fallaron')
+  // Margen extra de tokens: los modelos 2.5 gastan parte en "pensar" antes de responder
+  const { text, model } = await geminiGenerate(prompt, { maxOutputTokens: Math.max(max_tokens * 4, 1024), temperature })
+  console.log(`[Gemini Fallback Exitoso] Respondido usando ${model}`)
+  return { choices: [{ message: { content: stripThinking(text) } }] }
 }
 
 // ── Detección dinámica de modelos activos de Groq ────────────────
@@ -64,7 +113,10 @@ async function getActiveGroqModels() {
           !id.includes('safeguard') &&
           !id.includes('vision') &&
           !id.includes('mixtral') &&
-          !id.includes('8192')
+          !id.includes('8192') &&
+          !id.includes('tts') &&
+          !id.includes('orpheus') &&
+          !id.includes('playai')
         )
       lastGroqModelFetch = now
       console.log(`[Groq] Modelos activos detectados en tu cuenta (${cachedGroqModels.length}):`, cachedGroqModels.join(', '))
@@ -114,6 +166,9 @@ export async function createGroqChat(messages, max_tokens = 300, temperature = 0
           max_tokens,
           temperature,
         })
+        const msg = response?.choices?.[0]?.message
+        if (msg) msg.content = stripThinking(msg.content)
+        if (!msg?.content) throw new Error('respuesta vacía')
         return response
       } catch (err) {
         lastGroqErr = err
@@ -376,7 +431,7 @@ async function buildSystemPrompt(agentType, settings) {
 // ── Generar resumen de conversación para el asesor ───────────────
 async function generateSummary(history, lastText, clientName) {
   const historyText = history.map(m =>
-    `${m.sender === 'client' ? 'Cliente' : 'Bot'}: ${m.content}`
+    `${m.sender === 'client' ? 'Cliente' : m.sender === 'human' ? 'Operador' : 'Bot'}: ${m.content}`
   ).join('\n')
 
   try {
@@ -437,7 +492,7 @@ async function findProductImage(text, agentType) {
 }
 
 // ── Respuesta principal ──────────────────────────────────────────
-export async function getAIReply({ text, hasImage, imageBuffer, hasAudio, audioBuffer, audioMime, history, clientName = '', agentTypeOverride = null, imagesSent = {}, isFirstMessage = false }) {
+export async function getAIReply({ text, hasImage, imageBuffer, imageMime = 'image/jpeg', hasAudio, audioBuffer, audioMime, history, clientName = '', agentTypeOverride = null, imagesSent = {}, isFirstMessage = false }) {
   const settings = await db.getAISettings()
 
   // Audio → transcribir primero
@@ -448,7 +503,7 @@ export async function getAIReply({ text, hasImage, imageBuffer, hasAudio, audioB
       agentType: 'generalista', isHandoff: false, summary: null, transcribedText: null
     }
     console.log(`[Whisper] "${transcribed.substring(0, 80)}"`)
-    const aiRes = await getAIReply({ text: transcribed, hasImage: false, imageBuffer: null, history, clientName, imagesSent })
+    const aiRes = await getAIReply({ text: transcribed, hasImage: false, imageBuffer: null, history, clientName, imagesSent, isFirstMessage })
     aiRes.transcribedText = transcribed
     return aiRes
   }
@@ -463,21 +518,29 @@ export async function getAIReply({ text, hasImage, imageBuffer, hasAudio, audioB
     let imageDescription = null
     try {
       const systemPrompt = await buildSystemPrompt('servicios', settings)
-      const model = genAI.getGenerativeModel({ model: 'gemini-1.5-flash-latest' })
-      const imagePart = { inlineData: { data: imageBuffer.toString('base64'), mimeType: 'image/jpeg' } }
+      const imagePart = { inlineData: { data: imageBuffer.toString('base64'), mimeType: imageMime || 'image/jpeg' } }
       // Descripción para el asesor (separada de la respuesta al cliente)
-      const descResult = await model.generateContent([
-        'Describí en 2-3 líneas qué se ve en esta imagen (materiales, tipo de obra, estado, colores). Sé objetivo y técnico. Solo la descripción, sin saludos.',
-        imagePart
-      ])
-      imageDescription = descResult.response.text().trim()
-      // Respuesta al cliente
-      const chatResult = await model.generateContent([
+      try {
+        const desc = await geminiGenerate([
+          'Describí en 2-3 líneas qué se ve en esta imagen (materiales, tipo de obra, estado, colores). Sé objetivo y técnico. Solo la descripción, sin saludos.',
+          imagePart
+        ])
+        imageDescription = desc.text
+      } catch (err) {
+        console.error('[Gemini] Error describiendo imagen:', err.message)
+      }
+      // Respuesta al cliente (con el historial, para no perder el hilo)
+      const historyText = history.slice(-6).map(m =>
+        `${m.sender === 'client' ? 'Cliente' : 'Vos'}: ${m.content}`
+      ).join('\n')
+      const chat = await geminiGenerate([
         systemPrompt,
+        ...(historyText ? [`Conversación previa:\n${historyText}`] : []),
         imagePart,
-        text || 'El cliente mandó esta imagen. Analizala, identificá qué se ve y respondé de forma útil para orientarlo.'
+        text || 'El cliente mandó esta imagen. Analizala, identificá qué se ve y respondé de forma útil para orientarlo.',
+        'Respondé en no más de 3 líneas.'
       ])
-      reply = chatResult.response.text()
+      reply = stripThinking(chat.text) || reply
     } catch (err) {
       console.error('Error Gemini:', err.message)
     }
@@ -492,7 +555,7 @@ export async function getAIReply({ text, hasImage, imageBuffer, hasAudio, audioB
     try {
       const messages = [
         { role: 'system', content: systemPrompt },
-        ...history.map(m => ({ role: m.sender === 'ai' ? 'assistant' : 'user', content: m.content || '' })),
+        ...historyToMessages(history),
         { role: 'user', content: text || 'Quiero hablar con un asesor' }
       ];
       const r = await createGroqChat(messages, 200, 0.5)
@@ -521,7 +584,7 @@ export async function getAIReply({ text, hasImage, imageBuffer, hasAudio, audioB
   try {
     const messages = [
       { role: 'system', content: systemPrompt },
-      ...history.map(m => ({ role: m.sender === 'ai' ? 'assistant' : 'user', content: m.content || '' })),
+      ...historyToMessages(history),
       { role: 'user', content: text || '' }
     ]
 

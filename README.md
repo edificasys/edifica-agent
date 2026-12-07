@@ -30,7 +30,15 @@ npm install
 npm start
 ```
 
-Escaneá el QR que aparece en la consola con WhatsApp.
+Escaneá el QR desde el dashboard (Configuración → WhatsApp). El código se actualiza solo.
+
+La sesión de WhatsApp se guarda en la base de datos (tabla `wa_auth_state`), así que
+sobrevive reinicios y deploys de Render: no hace falta volver a escanear. Para desvincular
+y generar un QR nuevo usá el botón "Desvincular" del dashboard (`POST /api/wa/reset`).
+
+> ⚠️ No corras `npm run dev` contra la misma base que producción con el mismo
+> `WA_SESSION_ID`: las dos instancias se pelean la sesión (código 440). Usá
+> `WA_SESSION_ID=local-dev` en tu `.env` local.
 
 ### 4. Deploy en Render
 - Build command: `npm install`

@@ -1,19 +1,22 @@
-import pkg from '@whiskeysockets/baileys'
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage } = pkg
 import { Boom } from '@hapi/boom'
 import QRCode from 'qrcode'
 import cron from 'node-cron'
 import http from 'http'
 import dotenv from 'dotenv'
-import fs from 'fs'
-import Groq from 'groq-sdk'
-import { put } from '@vercel/blob'
-import { db } from './db.js'
+import B, { makeWASocket } from './baileys.js'
+import { db, pool } from './db.js'
 import { getAIReply, getAdvisorInfo, createGroqChat } from './ai.js'
-import { parsePlanillaText, generatePlanillaPDF } from './pdfPlanilla.js'
 import { sendAdminAlert, setAdminSocket } from './alerts.js'
+import { usePostgresAuthState } from './waAuth.js'
+import { createInboundHandler } from './inbound.js'
+import { conversationJid } from './waMessage.js'
 
 dotenv.config()
+
+const { DisconnectReason, fetchLatestBaileysVersion, makeCacheableSignalKeyStore } = B
+
+// Permite separar sesiones (p. ej. local vs. producción) usando la misma base de datos
+const WA_SESSION_ID = process.env.WA_SESSION_ID || 'default'
 
 let messageCount = 0
 let restartCount = 0
@@ -44,399 +47,242 @@ const _origError = console.error
 console.log   = (...a) => { _origLog(...a);   pushLog('info',  ...a) }
 console.error = (...a) => { _origError(...a); pushLog('error', ...a) }
 
+// Una promesa rechazada sin catch no debe tumbar el worker (y con él la conexión de WhatsApp)
+process.on('unhandledRejection', (err) => console.error('[unhandledRejection]', err?.message || err))
+
+// ── Logger para Baileys (sin dependencia de pino) ─────────────────────
+const WA_LOG_LEVEL = process.env.WA_LOG_LEVEL || 'error'  // silent | error | warn
+const waLogger = (() => {
+  const noop = () => {}
+  const fmt = (obj, msg) => {
+    if (typeof obj === 'string') return obj
+    const detail = obj?.err?.message || obj?.error?.message || (typeof obj?.trace === 'string' ? obj.trace.split('\n')[0] : '')
+    return [msg, detail].filter(Boolean).join(' — ')
+  }
+  const logger = {
+    level: WA_LOG_LEVEL === 'warn' ? 'warn' : 'error',
+    trace: noop,
+    debug: noop,
+    info: noop,
+    warn: WA_LOG_LEVEL === 'warn' ? (obj, msg) => console.log('[Baileys warn]', fmt(obj, msg)) : noop,
+    error: WA_LOG_LEVEL === 'silent' ? noop : (obj, msg) => console.error('[Baileys]', fmt(obj, msg)),
+    fatal: (obj, msg) => console.error('[Baileys fatal]', fmt(obj, msg)),
+  }
+  logger.child = () => logger
+  return logger
+})()
+
+// ── Mensajes enviados (para reintentos de WhatsApp) ───────────────────
+// Si el celular del cliente no pudo descifrar un mensaje, WhatsApp pide reenviarlo y
+// Baileys llama a getMessage(). Antes se devolvía un texto falso ("Mensaje desencriptado").
+const sentMessages = new Map()
+function rememberSent(m) {
+  if (!m?.key?.id || !m.message) return
+  sentMessages.set(m.key.id, m.message)
+  if (sentMessages.size > 500) sentMessages.delete(sentMessages.keys().next().value)
+}
+
+// ── Eventos en vivo para el dashboard (SSE) ───────────────────────────
+// Eventos con nombre ('chat', 'wa'): los dashboards viejos los ignoran (solo escuchan onmessage).
+function pushEvent(event, data) {
+  const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
+  for (const client of notifClients) {
+    try { client.write(payload) } catch { notifClients.delete(client) }
+  }
+}
+
+function setWaStatus(status) {
+  if (connectionStatus === status) return
+  connectionStatus = status
+  pushEvent('wa', { status })
+}
+
+// ── Procesamiento de mensajes entrantes ───────────────────────────────
+const inbound = createInboundHandler({
+  notify: (...args) => createAndPushNotif(...args),
+  emitChat: (convId) => pushEvent('chat', { convId }),
+  isOwnMessage: (id) => sentMessages.has(id),
+  onReplied: () => { messageCount++ },
+  getAIReply,
+  logger: waLogger,
+})
+
 // ── WhatsApp ──────────────────────────────────────────────────────────
+// La sesión se guarda en Postgres: sobrevive reinicios y deploys de Render.
+let authStore = null
+let reconnectTimer = null
+let connecting = false
+let shuttingDown = false
+let consecutiveFailures = 0
+
+async function getAuthStore() {
+  if (!authStore) authStore = await usePostgresAuthState(pool, WA_SESSION_ID)
+  return authStore
+}
+
+const backoffMs = () => Math.min(60000, 2000 * 2 ** Math.min(consecutiveFailures, 5))
+
+function scheduleReconnect(ms, why = '') {
+  if (shuttingDown) return
+  if (reconnectTimer) clearTimeout(reconnectTimer)
+  console.log(`[WA] Reconectando en ${Math.max(1, Math.round(ms / 1000))}s${why ? ` (${why})` : ''}...`)
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null
+    connectToWhatsApp().catch(err => {
+      console.error('[WA] Error iniciando la conexión:', err.message)
+      consecutiveFailures++
+      scheduleReconnect(backoffMs(), 'error al iniciar')
+    })
+  }, ms)
+}
+
 async function connectToWhatsApp() {
-  const { state, saveCreds } = await useMultiFileAuthState('./auth_info')
-  const { version } = await fetchLatestBaileysVersion()
-
-  const sock = activeSock = makeWASocket({
-    version,
-    auth: state,
-    printQRInTerminal: false,
-    markOnlineOnConnect: false,
-    syncFullHistory: false,
-    generateHighQualityLinkPreview: true,
-    getMessage: async (key) => {
-      return { conversation: 'Mensaje desencriptado' }
-    },
-    logger: {
-      level: 'silent', log: () => {}, info: () => {}, warn: () => {},
-      error: console.error, trace: () => {}, debug: () => {},
-      child: () => ({ level: 'silent', log: () => {}, info: () => {}, warn: () => {}, error: console.error, trace: () => {}, debug: () => {} })
-    }
-  })
-
-  setAdminSocket(sock)
-  sock.ev.on('creds.update', saveCreds)
-
-  sock.ev.on('connection.update', async (update) => {
-    const { connection, lastDisconnect, qr } = update
-
-    if (qr) {
-      latestQR = qr
-      connectionStatus = 'qr'
-      console.log('Nuevo QR generado. Escanealo en el dashboard.')
+  if (connecting || shuttingDown) return
+  connecting = true
+  try {
+    const auth = await getAuthStore()
+    const { version, error } = await fetchLatestBaileysVersion().catch(e => ({ error: e }))
+    if (error) console.log('[WA] No se pudo consultar la versión de WhatsApp Web; se usa la incluida en Baileys.')
+    if (shuttingDown) return
+    if (auth !== authStore) {
+      // La sesión se reinició mientras se conectaba: reintentar con la sesión nueva
+      scheduleReconnect(500, 'sesión reiniciada durante la conexión')
+      return
     }
 
-    if (connection === 'close') {
-      const code = new Boom(lastDisconnect?.error)?.output?.statusCode
-      const shouldReconnect = code !== DisconnectReason.loggedOut
-      connectionStatus = shouldReconnect ? 'disconnected' : 'logged_out'
-      restartCount++
-      console.log(`Conexión cerrada. Código: ${code}. Reconectando: ${shouldReconnect}`)
+    // Cerrar el socket anterior (sus eventos se ignoran porque deja de ser el activo)
+    const previous = activeSock
+    activeSock = null
+    if (previous) { try { previous.end(undefined) } catch {} }
 
-      if (shouldReconnect) {
-        console.log('Reconectando en 5 segundos...')
-        setTimeout(connectToWhatsApp, 5000)
-      } else {
-        await sendAdminAlert('Sesión cerrada de WhatsApp.\nEscaneá el QR de nuevo desde el dashboard.')
-        console.log('Sesión cerrada. Necesita nuevo QR. Limpiando sesión y generando nuevo QR...')
-        if (fs.existsSync('./auth_info')) {
-          fs.rmSync('./auth_info', { recursive: true, force: true })
-        }
-        setTimeout(connectToWhatsApp, 5000)
-      }
+    const sock = makeWASocket({
+      ...(version ? { version } : {}),
+      auth: { creds: auth.state.creds, keys: makeCacheableSignalKeyStore(auth.state.keys, waLogger) },
+      logger: waLogger,
+      printQRInTerminal: false,
+      markOnlineOnConnect: false,
+      syncFullHistory: false,
+      getMessage: async (key) => sentMessages.get(key.id),
+    })
+    activeSock = sock
+
+    // Registrar todo lo que envía el bot (respuestas, derivaciones, alertas)
+    const rawSend = sock.sendMessage
+    sock.sendMessage = async (...args) => {
+      const sent = await rawSend(...args)
+      rememberSent(sent)
+      return sent
+    }
+    setAdminSocket(sock)
+
+    sock.ev.on('creds.update', auth.saveCreds)
+    sock.ev.on('connection.update', (update) => {
+      onConnectionUpdate(sock, update).catch(err => console.error('[WA] Error en connection.update:', err.message))
+    })
+    sock.ev.on('messages.upsert', (event) => {
+      if (sock !== activeSock) return
+      inbound.handleUpsert(sock, event)
+    })
+  } finally {
+    connecting = false
+  }
+}
+
+async function onConnectionUpdate(sock, update) {
+  if (sock !== activeSock) return  // eventos de un socket viejo
+  const { connection, lastDisconnect, qr } = update
+
+  if (qr) {
+    latestQR = qr
+    connectionStatus = 'qr'
+    pushEvent('wa', { status: 'qr' })  // el dashboard muestra el QR nuevo al instante
+    console.log('Nuevo QR generado. Escanealo en el dashboard.')
+  }
+
+  if (connection === 'open') {
+    latestQR = null
+    consecutiveFailures = 0
+    setWaStatus('connected')
+    console.log('Conectado a WhatsApp correctamente')
+    await sendAdminAlert(
+      'Worker conectado y funcionando.\n' +
+      `Hora: ${new Date().toLocaleString('es-AR', { timeZone: 'America/Argentina/Buenos_Aires' })}`
+    )
+  }
+
+  if (connection === 'close') {
+    latestQR = null
+    activeSock = null
+    restartCount++
+    const err = lastDisconnect?.error
+    const code = err?.output?.statusCode ?? new Boom(err)?.output?.statusCode
+    const reason = DisconnectReason[code] || 'desconocido'
+    console.log(`Conexión cerrada. Código: ${code} (${reason}). ${err?.message || ''}`)
+    const auth = await getAuthStore()
+
+    if (code === DisconnectReason.loggedOut || code === DisconnectReason.multideviceMismatch) {
+      // Desvinculado desde el celular (o sesión inválida): borrar y generar un QR nuevo
+      setWaStatus('logged_out')
+      console.log('Sesión cerrada. Necesita nuevo QR. Limpiando sesión y generando nuevo QR...')
+      await createAndPushNotif('wa_status', 'WhatsApp desvinculado', 'La sesión de WhatsApp se cerró. Escaneá el nuevo QR desde Configuración.', {})
+      await auth.clear().catch(e => console.error('[WA] Error borrando sesión:', e.message))
+      authStore = null
+      scheduleReconnect(2000, 'sesión cerrada')
+      return
     }
 
-    if (connection === 'open') {
-      connectionStatus = 'connected'
-      latestQR = null
-      console.log('Conectado a WhatsApp correctamente')
-      await sendAdminAlert(
-        'Worker conectado y funcionando.\n' +
-        `Hora: ${new Date().toLocaleString('es-AR', { timeZone: 'America/Argentina/Buenos_Aires' })}`
-      )
+    setWaStatus('disconnected')
+    if (code === DisconnectReason.connectionReplaced) {
+      console.error('[WA] Otra conexión abrió esta misma sesión (código 440). Si hay otro servidor o un "npm run dev" usando la misma base de datos, apagalo o configurale otro WA_SESSION_ID.')
+      scheduleReconnect(60000, 'sesión abierta en otro lado')
+    } else if (code === DisconnectReason.restartRequired) {
+      scheduleReconnect(500, 'reinicio requerido después de vincular')
+    } else if (!auth.isRegistered()) {
+      scheduleReconnect(1000, 'el QR expiró, generando otro')
+    } else if (code === DisconnectReason.forbidden) {
+      scheduleReconnect(5 * 60000, 'WhatsApp rechazó la conexión (403)')
+    } else {
+      consecutiveFailures++
+      scheduleReconnect(backoffMs())
     }
-  })
+  }
+}
 
-  sock.ev.on('messages.upsert', async ({ messages, type }) => {
-    if (type !== 'notify') return
-
-    for (const msg of messages) {
-      if (msg.key.fromMe) continue          // saltar propios
-      if (!msg.message) continue            // saltar vacíos
-
-      const jid = msg.key.remoteJid || ''
-      if (!jid) continue
-      if (jid.endsWith('@g.us')) continue                   // ignorar grupos
-      if (jid === 'status@broadcast') continue              // ignorar estados/stories
-      // WhatsApp usa @lid (ID interno) en cuentas nuevas en vez del número real
-      const isLid = jid.endsWith('@lid')
-      const isPhone = jid.endsWith('@s.whatsapp.net')
-      if (!isPhone && !isLid) {
-        console.log(`[SKIP] JID desconocido: ${jid}`)
-        continue
-      }
-
-      // Obtener el número real si viene en alt o participant
-      const realPhoneJid = msg.key?.remoteJidAlt || (isPhone ? jid : null)
-      const realPhone = realPhoneJid ? realPhoneJid.replace('@s.whatsapp.net', '') : null
-      const identifier = realPhone || (isPhone ? jid.replace('@s.whatsapp.net', '') : jid.replace('@lid', ''))
-
-      console.log(`[MSG] jid=${jid} id=${identifier} lid=${isLid} name=${msg.pushName}`)
-
-      // Leer config de BD (teléfonos se gestionan desde el dashboard en Mi Negocio -> Asesores)
-      const settings = await db.getAISettings().catch(() => null)
-      const advisorInfo = getAdvisorInfo(settings)
-      const ADMIN    = settings?.admin_phone    || process.env.ADMIN_PHONE    || advisorInfo.phone || ''
-      const REDIRECT = settings?.redirect_phone || process.env.REDIRECT_PHONE || advisorInfo.phone || ''
-
-      if (ADMIN && identifier === ADMIN) continue
-
-      // Blacklist global (nadie puede chatear)
-      if (settings?.blacklist_all) {
-        console.log(`[BLOQUEADO] Blacklist global activa — ignorando ${identifier}`)
-        continue
-      }
-
-      // Whitelist (solo ciertos números permitidos)
-      const ALLOWED = (settings?.allowed_phones?.length)
-        ? settings.allowed_phones
-        : (process.env.ALLOWED_PHONES || '').split(',').map(p => p.trim()).filter(Boolean)
-      if (ALLOWED.length > 0 && !ALLOWED.includes(identifier)) {
-        console.log(`[BLOQUEADO] "${identifier}" no está en whitelist [${ALLOWED.join(', ')}]`)
-        continue
-      }
-
-      // Blacklist específica (números bloqueados individualmente)
-      const BLACKLIST = settings?.blacklist_phones || []
-      if (BLACKLIST.includes(identifier)) {
-        console.log(`[BLOQUEADO] "${identifier}" está en blacklist`)
-        continue
-      }
-      console.log(`[PERMITIDO] ${identifier} (${msg.pushName})`)
-
-      const text     = msg.message.conversation || msg.message.extendedTextMessage?.text || ''
-      const hasImage = !!msg.message.imageMessage
-      const hasAudio = !!msg.message.audioMessage || !!msg.message.pttMessage
-      const audioMime = msg.message.audioMessage?.mimetype || msg.message.pttMessage?.mimetype || 'audio/ogg'
-      let imageBuffer = null
-      let audioBuffer = null
-
-      try {
-        if (hasImage) {
-          try { imageBuffer = await downloadMediaMessage(msg, 'buffer', {}) } catch (e) { console.error('[IMG] Error descarga:', e.message) }
-        }
-        if (hasAudio) {
-          try { audioBuffer = await downloadMediaMessage(msg, 'buffer', {}) } catch (e) { console.error('[AUDIO] Error descarga:', e.message) }
-        }
-
-        const contact = await db.upsertContact(identifier, msg.pushName || '', jid)
-
-        // Detectar si es primer mensaje de este contacto (history vacío antes de guardar)
-        const prevHistory = await db.getRecentMessages(contact.conversation_id, 1)
-        const isFirstMessage = prevHistory.length === 0
-
-        const history = await db.getRecentMessages(contact.conversation_id, 10)
-
-        // Reset recontacto porque el cliente volvió a escribir
-        await db.resetRecontact(contact.conversation_id).catch(() => {})
-
-        // Imágenes ya enviadas en esta conversación
-        const imagesSent = await db.getImagesSent(contact.conversation_id).catch(() => ({}))
-
-        const convInfo = await db.getConversationWithContact(contact.conversation_id)
-        if (convInfo?.bot_paused) {
-          const saved = text || (hasImage ? '[imagen]' : hasAudio ? '[audio]' : '[mensaje]')
-          await db.saveMessage(contact.conversation_id, 'client', saved, 'cliente', null, hasAudio ? 'audio' : hasImage ? 'image' : 'text')
-          await createAndPushNotif('conv_active', 'Mensaje (bot en pausa)', `${msg.pushName || identifier}: "${saved.substring(0, 60)}"`, { convId: contact.conversation_id, phone: identifier, name: msg.pushName || '' })
-          continue
-        }
-
-        const result = await getAIReply({ text, hasImage, imageBuffer, hasAudio, audioBuffer, audioMime, history, clientName: msg.pushName || identifier, imagesSent, isFirstMessage })
-
-        const { reply, agentType, isHandoff, isPlanillaHandoff, summary, imageInfo, imageDescription, transcribedText } = result
-
-        let uploadedMediaUrl = null
-        const msgType = hasAudio ? 'audio' : hasImage ? 'image' : 'text'
-
-        if (hasImage && imageBuffer) {
-          if (process.env.BLOB_READ_WRITE_TOKEN) {
-            try {
-              const blob = await put(`whatsapp/${Date.now()}.jpg`, imageBuffer, {
-                access: 'public',
-                token: process.env.BLOB_READ_WRITE_TOKEN
-              })
-              uploadedMediaUrl = blob.url
-              console.log('[Blob] Imagen subida a Vercel:', uploadedMediaUrl)
-            } catch (err) {
-              console.error('[Blob] Error subiendo imagen:', err.message)
-            }
-          }
-          // Fallback a Base64 data URL para asegurar visualización en el dashboard
-          if (!uploadedMediaUrl) {
-            uploadedMediaUrl = `data:image/jpeg;base64,${imageBuffer.toString('base64')}`
-          }
-        }
-
-        if (hasAudio && audioBuffer) {
-          if (process.env.BLOB_READ_WRITE_TOKEN) {
-            try {
-              const ext = audioMime.includes('mp4') ? 'm4a' : audioMime.includes('mpeg') ? 'mp3' : 'ogg'
-              const blob = await put(`whatsapp/${Date.now()}.${ext}`, audioBuffer, {
-                access: 'public',
-                token: process.env.BLOB_READ_WRITE_TOKEN
-              })
-              uploadedMediaUrl = blob.url
-              console.log('[Blob] Audio subido a Vercel:', uploadedMediaUrl)
-            } catch (err) {
-              console.error('[Blob] Error subiendo audio:', err.message)
-            }
-          }
-          // Fallback a Base64 data URL para reproducción de audio en el dashboard
-          if (!uploadedMediaUrl) {
-            const cleanMime = audioMime.split(';')[0] || 'audio/ogg'
-            uploadedMediaUrl = `data:${cleanMime};base64,${audioBuffer.toString('base64')}`
-          }
-        }
-
-        // Formatear mensaje para el historial y chat
-        let saved = text || ''
-        if (hasAudio) {
-          saved = transcribedText ? `🎤 [Audio transcripto]: "${transcribedText}"` : '🎤 [Audio recibido]'
-        } else if (hasImage) {
-          saved = imageDescription ? (text ? `${text} 🖼️ [Imagen: ${imageDescription.substring(0, 100)}]` : `🖼️ [Imagen: ${imageDescription.substring(0, 120)}]`) : (text ? `${text} 🖼️ [Imagen]` : '🖼️ [Imagen]')
-        } else if (!saved) {
-          saved = '[Mensaje]'
-        }
-
-        await db.saveMessage(contact.conversation_id, 'client', saved, 'cliente', uploadedMediaUrl, msgType)
-        await db.saveMessage(contact.conversation_id, 'ai', reply, agentType, null, 'text')
-
-        // Enviar respuesta al cliente vía WhatsApp
-        try {
-          await sock.sendMessage(msg.key.remoteJid, { text: reply })
-        } catch (sendErr) {
-          console.error(`[WA Send Error to ${msg.key.remoteJid}]:`, sendErr.message)
-          if (msg.key.remoteJid?.endsWith('@lid') && identifier && !identifier.includes('@') && identifier !== jid.replace('@lid', '')) {
-            try {
-              await sock.sendMessage(`${identifier}@s.whatsapp.net`, { text: reply })
-              console.log(`[WA Send] Reintento exitoso a ${identifier}@s.whatsapp.net`)
-            } catch (retryErr) {
-              console.error(`[WA Send Retry Error]:`, retryErr.message)
-            }
-          }
-        }
-
-        // Enviar imagen de producto (solo si no fue enviada ya en esta conversación)
-        if (imageInfo) {
-          const productKey = String(imageInfo.productId || imageInfo.productName || 'unknown')
-          const alreadySent = !!imagesSent[productKey]
-
-          if (!alreadySent && imageInfo.imageData) {
-            try {
-              const base64 = imageInfo.imageData.replace(/^data:image\/\w+;base64,/, '')
-              const imgBuffer = Buffer.from(base64, 'base64')
-              await sock.sendMessage(msg.key.remoteJid, { image: imgBuffer, caption: imageInfo.productName || '' })
-              await db.markImageSent(contact.conversation_id, imageInfo.productId, imageInfo.productName)
-              await createAndPushNotif('image_sent', 'Imagen enviada', `Se envió imagen de "${imageInfo.productName}" a ${msg.pushName || identifier}`, { convId: contact.conversation_id, phone: identifier, productName: imageInfo.productName })
-            } catch (imgErr) {
-              console.error('[IMG] Error enviando imagen:', imgErr.message)
-            }
-          }
-          // Si el producto existe pero no tiene imagen cargada
-          if (!imageInfo.imageData) {
-            const prodDesc = imageInfo.productDescription ? `\n\n${imageInfo.productDescription}` : ''
-            const advisorLinkMsg = advisorInfo.link
-              ? `\n\nPronto las podrás ver aquí. Si querés más detalles, podés contactar a nuestro asesor 👇\n${advisorInfo.link}`
-              : `\n\nPronto las podrás ver aquí. Dejanos tu consulta y te responderemos a la brevedad.`
-            await sock.sendMessage(msg.key.remoteJid, { text: `Por el momento estamos cargando las imágenes de ${imageInfo.productName}.${prodDesc}${advisorLinkMsg}` })
-            await createAndPushNotif('missing_image', `Imagen faltante: ${imageInfo.productName}`, `${msg.pushName || identifier} pidió ver "${imageInfo.productName}" pero no tiene imágenes cargadas`, { convId: contact.conversation_id, phone: identifier, productId: imageInfo.productId, productName: imageInfo.productName })
-          }
-        } else if (agentType === 'productos' && /foto|imagen|ver|mostrá|catálogo/i.test(text || '')) {
-          await createAndPushNotif('missing_image', 'Cliente pide imágenes', `${msg.pushName || identifier} pidió ver imágenes/catálogo pero no se encontró producto específico`, { convId: contact.conversation_id, phone: identifier })
-        }
-
-        // Notificación: primer contacto o conversación activa
-        if (isFirstMessage) {
-          await createAndPushNotif('new_contact', 'Nuevo cliente', `${msg.pushName || identifier} se contactó por primera vez`, { convId: contact.conversation_id, phone: identifier, name: msg.pushName || '' })
-        } else {
-          await createAndPushNotif('conv_active', 'Conversación activa', `${msg.pushName || identifier}: "${(text || saved).substring(0, 60)}"`, { convId: contact.conversation_id, phone: identifier, name: msg.pushName || '' })
-        }
-
-        // Derivación especial: Planilla de Medidas confirmada (genera PDF y rota asesor)
-        if (isPlanillaHandoff && summary) {
-          const clientName = msg.pushName || identifier
-
-          // 1. Asignar asesor rotado (Round-Robin estricto para no mandar a todos ni repetir)
-          const chosenAdvisor = await db.getNextRotatedAdvisor(settings, 'medidas')
-          const advisorPhone = chosenAdvisor.phone || REDIRECT
-
-          // 2. Generar el PDF oficial con el diseño exacto de EDIFICA EQUIPAMIENTOS
-          let pdfBuffer = null
-          let parsedData = null
-          try {
-            parsedData = parsePlanillaText(summary, clientName)
-            pdfBuffer = await generatePlanillaPDF(parsedData)
-            console.log(`[PLANILLA] PDF generado exitosamente (${pdfBuffer.length} bytes) para ${parsedData.obra || clientName}`)
-          } catch (pdfErr) {
-            console.error('[PLANILLA] Error generando PDF:', pdfErr.message)
-          }
-
-          const planillaAdvisorMsg =
-            `📐 *NUEVA PLANILLA DE MEDIDAS DE OBRA*\n\n` +
-            `👤 *Cliente:* ${clientName}\n` +
-            `📱 *WhatsApp:* wa.me/+${identifier}\n` +
-            `📍 *Dirección:* ${parsedData?.direccion || 'A confirmar'}\n` +
-            `👷 *Asesor asignado:* ${chosenAdvisor.name}\n\n` +
-            `${summary}\n\n` +
-            `📎 *Adjunto el documento PDF oficial con el relevamiento técnico.*\n\n` +
-            `⏰ ${new Date().toLocaleString('es-AR', { timeZone: 'America/Argentina/Buenos_Aires' })}`
-
-          // 3. Enviar PDF y datos exclusivamente AL ASESOR ASIGNADO (SOLO A UNO)
-          try {
-            if (advisorPhone) {
-              const cleanAdvisorPhone = String(advisorPhone).replace(/[^0-9]/g, '')
-              await sock.sendMessage(`${cleanAdvisorPhone}@s.whatsapp.net`, { text: planillaAdvisorMsg })
-              if (pdfBuffer) {
-                await sock.sendMessage(`${cleanAdvisorPhone}@s.whatsapp.net`, {
-                  document: pdfBuffer,
-                  mimetype: 'application/pdf',
-                  fileName: `Planilla_Medidas_${(parsedData?.obra || clientName).replace(/[^a-zA-Z0-9]/g, '_')}.pdf`,
-                  caption: `📄 Planilla oficial de relevamiento - Obra ${parsedData?.obra || clientName}`
-                })
-              }
-              console.log(`[PLANILLA] Planilla y PDF enviados exclusivamente al asesor rotado ${cleanAdvisorPhone} (${chosenAdvisor.name})`)
-            }
-          } catch (e) {
-            console.error('[PLANILLA] Error enviando planilla al asesor:', e.message)
-          }
-
-          // 4. Enviar PDF también AL CLIENTE para su constancia
-          try {
-            if (pdfBuffer) {
-              await sock.sendMessage(msg.key.remoteJid, {
-                document: pdfBuffer,
-                mimetype: 'application/pdf',
-                fileName: `Planilla_Medidas_${(parsedData?.obra || clientName).replace(/[^a-zA-Z0-9]/g, '_')}.pdf`,
-                caption: `📄 ¡Acá tenés la Planilla de Medidas oficial en PDF de tu obra! Ya se la envié a nuestro asesor técnico para preparar la cotización y coordinar producción. 🙌`
-              })
-              console.log(`[PLANILLA] PDF enviado al cliente ${identifier}`)
-            }
-          } catch (e) {
-            console.error('[PLANILLA] Error enviando PDF al cliente:', e.message)
-          }
-
-          // 5. Guardar en Base de Datos con su PDF en Base64
-          await db.savePlanillaMedidas({
-            conv_id: contact.conversation_id,
-            contact_id: contact.id,
-            obra: parsedData?.obra || clientName,
-            direccion: parsedData?.direccion || null,
-            relevo: parsedData?.relevo || clientName,
-            vanos: parsedData?.vanos || [],
-            observaciones: parsedData?.observaciones || null,
-            formatted_text: summary,
-            pdf_base64: pdfBuffer ? pdfBuffer.toString('base64') : null,
-            status: 'confirmada'
-          }).catch(err => console.error('[DB Planilla Error]:', err.message))
-
-          await createAndPushNotif('planilla_medidas', 'Planilla de Medidas confirmada', `${clientName} completó la planilla de relevamiento (Asesor: ${chosenAdvisor.name})`, {
-            convId: contact.conversation_id,
-            phone: identifier,
-            name: clientName,
-            summary,
-            advisor: chosenAdvisor.name,
-            waLink: `https://wa.me/${identifier}`
-          })
-        } else if (isHandoff && summary) {
-          // Derivación general a asesor (asignación equitativa Round-Robin a un solo asesor)
-          const clientName = msg.pushName || identifier
-          const chosenAdvisor = await db.getNextRotatedAdvisor(settings)
-          const advisorPhone = chosenAdvisor.phone || REDIRECT
-          const imgLine = imageDescription ? `\n🖼️ *Imagen enviada por el cliente:* ${imageDescription}\n` : ''
-          const adminMsg =
-            `🔔 *Cliente derivado a asesor*\n\n` +
-            `👤 *Cliente:* ${clientName}\n` +
-            `📱 *Número:* wa.me/+${identifier}\n` +
-            `👷 *Asesor asignado:* ${chosenAdvisor.name}\n\n` +
-            `📋 *Resumen de la consulta:*\n${summary}${imgLine}\n` +
-            `⏰ ${new Date().toLocaleString('es-AR', { timeZone: 'America/Argentina/Buenos_Aires' })}`
-          try {
-            if (advisorPhone) {
-              const validPhone = String(advisorPhone).replace(/[^0-9]/g, '')
-              await sock.sendMessage(`${validPhone}@s.whatsapp.net`, { text: adminMsg })
-              if (imageBuffer && imageDescription) {
-                await sock.sendMessage(`${validPhone}@s.whatsapp.net`, { image: imageBuffer, caption: `📎 Imagen enviada por ${clientName}` })
-              }
-              console.log(`[REDIR] Resumen enviado exclusivamente al asesor rotado ${validPhone} (${chosenAdvisor.name})`)
-            }
-          } catch (e) {
-            console.error('[REDIR] Error enviando resumen al asesor:', e.message)
-          }
-          await createAndPushNotif('handoff', 'Derivación a asesor', `${clientName} fue derivado al asesor ${chosenAdvisor.name}`, { convId: contact.conversation_id, phone: identifier, name: clientName, summary, advisor: chosenAdvisor.name, waLink: `https://wa.me/${identifier}` })
-        }
-
-        messageCount++
-        const preview = text || (hasImage ? '[imagen]' : '[audio]')
-        console.log(`[${identifier}][${agentType}] → "${preview.substring(0, 40)}" → "${reply.substring(0, 40)}"`)
-      } catch (err) {
-        console.error(`Error procesando mensaje de ${identifier}:`, err.message)
-      }
+// Desvincula el número y genera un QR nuevo (botón del dashboard)
+async function resetWhatsAppSession() {
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null }
+  const sock = activeSock
+  activeSock = null
+  latestQR = null
+  if (sock) {
+    if (connectionStatus === 'connected') {
+      try { await sock.logout('Reinicio desde el dashboard') } catch (e) { console.error('[WA] Error en logout:', e.message) }
     }
-  })
+    try { sock.end(undefined) } catch {}
+  }
+  const auth = await getAuthStore()
+  await auth.clear()
+  authStore = null
+  setWaStatus('disconnected')
+  scheduleReconnect(1000, 'sesión reiniciada desde el dashboard')
+}
 
-  return sock
+// Envía a una conversación guardada; si el chat es @lid y falla, reintenta al número real
+async function sendToConversation(conv, content) {
+  const primary = conversationJid(conv)
+  const phone = String(conv.phone || '')
+  const alt = primary.endsWith('@lid') && /^\d{8,15}$/.test(phone) && !primary.startsWith(`${phone}@`)
+    ? `${phone}@s.whatsapp.net`
+    : null
+  try {
+    await activeSock.sendMessage(primary, content)
+    return primary
+  } catch (err) {
+    if (!alt) throw err
+    console.error(`[WA Send Error to ${primary}]:`, err.message, '— reintentando al número')
+    await activeSock.sendMessage(alt, content)
+    return alt
+  }
 }
 
 // ── Push notification to SSE clients ─────────────────────────────────
@@ -486,14 +332,20 @@ cron.schedule('*/5 * * * *', async () => {
         continue
       }
 
+      // No recontactar conversaciones que un operador tomó
+      const convInfo = await db.getConversationWithContact(conv.conversation_id).catch(() => null)
+      if (convInfo?.bot_paused) {
+        await db.setRecontactSent(conv.conversation_id)
+        continue
+      }
+
       const history = await db.getRecentMessages(conv.conversation_id, 10)
       const result  = await getAIReply({ text: '', hasImage: false, imageBuffer: null, hasAudio: false, audioBuffer: null, history, clientName: conv.name || conv.phone, agentTypeOverride: 'recontacto' })
       if (result.reply && !result.isError) {
-        const isLid = conv.phone.length >= 14 && !conv.phone.startsWith('549');
-        const targetJid = conv.jid || conv.contact_jid || (conv.phone.includes('@') ? conv.phone : (isLid ? `${conv.phone}@lid` : `${conv.phone}@s.whatsapp.net`))
-        await activeSock.sendMessage(targetJid, { text: result.reply })
+        await sendToConversation(conv, { text: result.reply })
         await db.saveMessage(conv.conversation_id, 'ai', result.reply, 'recontacto')
         await db.setRecontactSent(conv.conversation_id)
+        pushEvent('chat', { convId: conv.conversation_id })
         await createAndPushNotif('recontacto', 'Recontacto enviado', `Seguimiento automático a ${conv.name || conv.phone}`, { convId: conv.conversation_id, phone: conv.phone, name: conv.name })
         console.log(`[Recontacto] Enviado a ${conv.phone}`)
       }
@@ -513,11 +365,14 @@ function setCORS(res) {
 }
 
 async function checkAuth(req, res) {
+  // EventSource (SSE) no puede mandar headers: para los streams se acepta ?token= / ?key=
+  const query = new URL(req.url, 'http://localhost').searchParams
+  const dashKey = req.headers['x-dashboard-key'] || query.get('key')
   // Legacy secret key
-  if (DASHBOARD_SECRET && req.headers['x-dashboard-key'] === DASHBOARD_SECRET) return { role: 'superadmin', username: 'system' }
-  if (!DASHBOARD_SECRET && !req.headers['x-session-token']) return { role: 'superadmin', username: 'system' }
+  if (DASHBOARD_SECRET && dashKey === DASHBOARD_SECRET) return { role: 'superadmin', username: 'system' }
+  const token = req.headers['x-session-token'] || query.get('token')
+  if (!DASHBOARD_SECRET && !token) return { role: 'superadmin', username: 'system' }
   // Session token
-  const token = req.headers['x-session-token']
   if (token) {
     const user = await db.getUserByToken(token).catch(() => null)
     if (user) return user
@@ -668,6 +523,16 @@ Respondé en español rioplatense, mensajes cortos y claros. Sé amigable pero d
     }
     const qrImage = await QRCode.toDataURL(latestQR)
     return json(res, { hasQR: true, qrImage, status: connectionStatus })
+  }
+
+  // POST /api/wa/reset — desvincula el número y genera un QR nuevo
+  if (url === '/api/wa/reset' && req.method === 'POST') {
+    if (!['superadmin', 'administracion'].includes(authUser.role)) return json(res, { error: 'Sin permiso' }, 403)
+    try {
+      await resetWhatsAppSession()
+      await db.logActivity(authUser.id, authUser.username, 'reset_whatsapp', {}).catch(() => {})
+      return json(res, { ok: true })
+    } catch (err) { return json(res, { error: err.message }, 500) }
   }
 
   // GET /api/stats
@@ -928,10 +793,14 @@ Respondé en español rioplatense, mensajes cortos y claros. Sé amigable pero d
       if (!activeSock || connectionStatus !== 'connected') return json(res, { error: 'WhatsApp no conectado' }, 503)
       const conv = await db.getConversationWithContact(convId)
       if (!conv) return json(res, { error: 'Conversación no encontrada' }, 404)
-      const isLid = conv.phone.length >= 14 && !conv.phone.startsWith('549');
-      const targetJid = conv.jid || conv.contact_jid || (conv.phone.includes('@') ? conv.phone : (isLid ? `${conv.phone}@lid` : `${conv.phone}@s.whatsapp.net`))
-      await activeSock.sendMessage(targetJid, { text: message.trim() })
+      try {
+        await sendToConversation(conv, { text: message.trim() })
+      } catch (sendErr) {
+        console.error(`[Envío manual] Error enviando a conversación ${convId}:`, sendErr.message)
+        return json(res, { error: `WhatsApp no aceptó el mensaje: ${sendErr.message}` }, 502)
+      }
       await db.saveMessage(convId, 'human', message.trim(), 'human', null, 'text')
+      pushEvent('chat', { convId })
       await db.logActivity(authUser.id, authUser.username, 'mensaje_manual', { convId, phone: conv.phone, preview: message.substring(0, 50) })
       await createAndPushNotif('human_msg', 'Mensaje manual enviado', `${authUser.name || authUser.username} → ${conv.name || conv.phone}: "${message.substring(0, 50)}"`, { convId, phone: conv.phone })
       return json(res, { ok: true })
@@ -963,6 +832,8 @@ Respondé en español rioplatense, mensajes cortos y claros. Sé amigable pero d
       const { paused } = await parseBody(req)
       const convId = parseInt(convPauseMatch[1])
       await db.setBotPaused(convId, !!paused)
+      await db.logActivity(authUser.id, authUser.username, paused ? 'pausar_bot' : 'reanudar_bot', { convId }).catch(() => {})
+      pushEvent('chat', { convId })
       return json(res, { ok: true })
     } catch (err) { return json(res, { error: err.message }, 500) }
   }
@@ -1032,6 +903,8 @@ Respondé en español rioplatense, mensajes cortos y claros. Sé amigable pero d
       'Access-Control-Allow-Origin': '*',
     })
     notifClients.add(res)
+    // Estado actual de WhatsApp al conectarse (el dashboard actualiza el badge/QR)
+    res.write(`event: wa\ndata: ${JSON.stringify({ status: connectionStatus })}\n\n`)
     const keepAlive = setInterval(() => res.write(':ping\n\n'), 25000)
     req.on('close', () => { notifClients.delete(res); clearInterval(keepAlive) })
     return
@@ -1163,14 +1036,37 @@ setInterval(async () => {
 }, 1000 * 60 * 30)
 
 // ── Arrancar ──────────────────────────────────────────────────────────
-console.log('Iniciando worker de WhatsApp...')
-connectToWhatsApp()
-
-// Ping interno cada 13 min
-cron.schedule('*/13 * * * *', () => {
-  http.get('http://localhost:' + (process.env.PORT || 3000), (res) => {
-    console.log('[Ping] Toque interno enviado. Status:', res.statusCode)
-  }).on('error', (err) => {
-    console.error('[Ping Error]', err.message)
-  })
+console.log(`Iniciando worker de WhatsApp (sesión "${WA_SESSION_ID}", guardada en la base de datos)...`)
+connectToWhatsApp().catch(err => {
+  console.error('[WA] Error iniciando la conexión:', err.message)
+  scheduleReconnect(5000, 'error al iniciar')
 })
+
+// Keep-alive cada 10 min. Render free apaga el servicio tras 15 min sin tráfico ENTRANTE:
+// un ping a localhost no cuenta, por eso se usa la URL pública (Render define RENDER_EXTERNAL_URL).
+const SELF_URL = (process.env.RENDER_EXTERNAL_URL || process.env.PUBLIC_URL || `http://localhost:${process.env.PORT || 3000}`).replace(/\/$/, '')
+cron.schedule('*/10 * * * *', async () => {
+  try {
+    const r = await fetch(`${SELF_URL}/health`, { signal: AbortSignal.timeout(20000) })
+    console.log('[Ping] Keep-alive enviado. Status:', r.status)
+  } catch (err) {
+    console.error('[Ping Error]', err.message)
+  }
+})
+
+// Cierre ordenado (deploys/reinicios de Render): se guarda la sesión y se cierra el
+// socket SIN desvincular el número.
+async function shutdown(signal) {
+  if (shuttingDown) return
+  shuttingDown = true
+  console.log(`[${signal}] Cerrando worker...`)
+  if (reconnectTimer) clearTimeout(reconnectTimer)
+  const sock = activeSock
+  activeSock = null
+  try { sock?.end(undefined) } catch {}
+  try { await authStore?.flush() } catch {}
+  server.close()
+  setTimeout(() => process.exit(0), 1000).unref()
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'))
+process.on('SIGINT', () => shutdown('SIGINT'))

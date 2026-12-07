@@ -3,7 +3,9 @@ import { createHash, randomBytes } from 'crypto'
 import dotenv from 'dotenv'
 dotenv.config()
 
-const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL })
+export const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL })
+// Neon cierra conexiones inactivas: sin este handler un error en un cliente ocioso tumba el proceso
+pool.on('error', (err) => console.error('[DB pool]', err.message))
 
 // ── Startup migrations — idempotent ──────────────────────────────
 async function runMigrations() {
@@ -149,13 +151,22 @@ export function verifyPassword(password, stored) {
 
 export const db = {
   // ── WhatsApp ──────────────────────────────────────────────────────
-  async upsertContact(phone, name, jid = null) {
+  async upsertContact(phone, name, jid = null, legacyId = null) {
+    // Contactos que antes se guardaron con su ID interno (@lid) pasan a su número real,
+    // conservando la conversación y el historial.
+    if (legacyId && legacyId !== phone) {
+      await pool.query(`
+        UPDATE contacts SET phone = $1
+        WHERE phone = $2 AND NOT EXISTS (SELECT 1 FROM contacts WHERE phone = $1)
+      `, [phone, legacyId])
+    }
+
     const { rows } = await pool.query(`
       INSERT INTO contacts (phone, name, jid, last_contact_at)
-      VALUES ($1, $2, $3, NOW())
+      VALUES ($1, NULLIF($2, ''), $3, NOW())
       ON CONFLICT (phone) DO UPDATE
         SET last_contact_at = NOW(),
-            name = COALESCE($2, contacts.name),
+            name = COALESCE(NULLIF($2, ''), contacts.name),
             jid = COALESCE($3, contacts.jid)
       RETURNING *
     `, [phone, name, jid])
@@ -172,7 +183,8 @@ export const db = {
         'INSERT INTO conversations (contact_id, jid) VALUES ($1, $2) RETURNING *',
         [contact.id, jid]
       )
-    } else if (jid && !conv.rows[0].jid) {
+    } else if (jid && conv.rows[0].jid !== jid) {
+      // Guardar siempre el último JID del chat: es al que hay que responder
       await pool.query('UPDATE conversations SET jid = $1 WHERE id = $2', [jid, conv.rows[0].id])
     }
 
@@ -182,20 +194,40 @@ export const db = {
   },
 
   async saveMessage(conversationId, sender, content, agentType = 'generalista', mediaUrl = null, type = 'text') {
-    await pool.query(`
+    const { rows } = await pool.query(`
       INSERT INTO messages (conversation_id, sender, type, content, agent_type, media_url)
       VALUES ($1, $2, $3, $4, $5, $6)
+      RETURNING id
     `, [conversationId, sender, type || 'text', content, agentType, mediaUrl])
 
     await pool.query(
       'UPDATE conversations SET last_message_at = NOW() WHERE id = $1',
       [conversationId]
     )
+    return rows[0]?.id
+  },
+
+  async updateMessageContent(messageId, content) {
+    if (!messageId) return
+    await pool.query('UPDATE messages SET content = $2 WHERE id = $1', [messageId, content])
+  },
+
+  // Conversación existente para un chat (se usa con mensajes enviados desde el celular)
+  async findConversationByJid(jid, user) {
+    const { rows } = await pool.query(`
+      SELECT conv.id, conv.bot_paused
+      FROM conversations conv
+      JOIN contacts c ON c.id = conv.contact_id
+      WHERE conv.jid = $1 OR c.jid = $1 OR c.phone = $2
+      ORDER BY conv.last_message_at DESC NULLS LAST
+      LIMIT 1
+    `, [jid, user || ''])
+    return rows[0] || null
   },
 
   async getRecentMessages(conversationId, limit = 10) {
     const { rows } = await pool.query(`
-      SELECT sender, content FROM messages
+      SELECT sender, content, agent_type FROM messages
       WHERE conversation_id = $1
       ORDER BY created_at DESC
       LIMIT $2
